@@ -1,60 +1,78 @@
 # Night Watch Care
 
-A care companion with two sides:
+A night-time safety net for hospital wards. It alerts nurses and families when an IV bag runs low or the flow stops, and it speaks to patients about their medicines in their own language.
 
-1. **Ward side** - IV monitoring, alerts and escalation for nurses.
-2. **Patient and family side** - voice-first medicine explanations in the local language, reminders, and a simple understanding check. The family or attendant is the real user.
+Built for **Winter Hacks** (WeMakeDevs x AWS) on AWS serverless services.
 
-## Architecture (ward side, built)
+## The problem
 
-```
-IV sensor / simulator --HTTPS POST (x-api-key)--> Lambda Function URL
-                                                      |
-                                  +-------------------+-------------------+
-                                  v                   v                   v
-                              Patients            IVReadings            Alerts
-                           (pk patient_id)   (pk patient_id, sk ts)  (pk patient_id,
-                                                                       sk alert_type)
-```
+At night, nobody watches an IV drip continuously. A bag can run empty or the line can kink and go unnoticed. Elderly and low-literacy patients also often do not know which medicine to take, when, or why.
 
-- `lambda/lambda_function.py` - ingest function (Python 3.12). Authenticates with a shared API key, stores each reading, evaluates alert rules, and writes each alert only once using a DynamoDB conditional write.
-- `simulator/simulator.py` - fake IV sensor with `normal`, `low` and `blocked` scenarios. One tick = 1 simulated minute, sent every 2 seconds.
+## What is built
 
-### Alert rules
-
-| Alert | Fires when |
+| Part | Status |
 |---|---|
-| `EMPTY` | 5 ml or less remains |
-| `FLOW_STOPPED` | expected rate > 0 but flow < 1 ml/hr |
-| `LOW_FLUID` | bag will be empty within 15 minutes at the current flow |
+| IV ingest, alert rules, de-duplicated alerts | Working |
+| Escalation: nurse and family notified by alert type (SNS email) | Working |
+| Unit tests for escalation logic | Working |
+| Simulated IV sensor | Working (simulation, no hardware) |
+| Patient voice page: medicine explained aloud (English / Hindi / Kannada), alarm at dose time, repeated reminders, voice or button reply, family and nurse alerted if the dose is missed | Prototype (alarm works while the page is open) |
 
-## Setup
+## Architecture
 
-1. Create three DynamoDB tables: `Patients` (pk `patient_id`), `IVReadings` (pk `patient_id`, sk `ts` Number), `Alerts` (pk `patient_id`, sk `alert_type`).
-2. Add a patient item, e.g. `{ "patient_id": "bed12", "expected_rate_ml_hr": 100 }`.
-3. Create a Lambda (Python 3.12) from `lambda/lambda_function.py`. Give its role read/write on the three tables. Set env var `API_KEY`. Enable a Function URL.
-4. Run the simulator:
-
-```bash
-export API_URL="https://xxxx.lambda-url.<region>.on.aws/"
-export API_KEY="your-secret"
-python simulator/simulator.py --patient bed12 --scenario low
+```mermaid
+flowchart LR
+    S["Simulated IV sensor"] -->|"HTTPS + API key"| I["Lambda: ingest"]
+    I --> P[("Patients")]
+    I --> R[("IVReadings")]
+    I --> A[("Alerts")]
+    A -->|"DynamoDB Stream"| E["Lambda: escalation"]
+    E --> N["SNS: nurse topic"]
+    E --> F["SNS: family topic"]
+    PT["Patient page"] --> PL["Lambda: patient"]
+    PL --> PO["Amazon Polly (voice)"]
+    PL --> N
+    PL --> F
 ```
 
-Windows PowerShell: `$env:API_URL="https://..."; $env:API_KEY="your-secret"`
+AWS services: Lambda, DynamoDB (and Streams), SNS, Polly.
 
-Never commit the API key or URL. They live in environment variables only.
+## Alert rules
 
-## Patient and family side (design)
+| Alert | Fires when | Who is told |
+|---|---|---|
+| `EMPTY` | 5 ml or less remains | Nurse and family |
+| `FLOW_STOPPED` | expected rate > 0 but flow < 1 ml/hr | Nurse and family |
+| `LOW_FLUID` | bag empty within 15 minutes at current flow | Nurse only |
 
-See [docs/design.md](docs/design.md). In short: no quizzes for patients. A voice-first flow, one big "I took it" button, one big "Call nurse" button, tablet pictures, local-language audio with a repeat button, and automatic escalation to the family or nurse when a dose is missed or the patient does not respond. Streaks and a short "what to watch for" check live in the caregiver view only.
+An open alert is stored once per patient and type, so nurses are not spammed.
+
+## Try it
+
+1. Create DynamoDB tables `Patients` (pk `patient_id`), `IVReadings` (pk `patient_id`, sk `ts` Number), `Alerts` (pk `patient_id`, sk `alert_type`, stream on with new and old images).
+2. Deploy `lambda/lambda_function.py` (set `API_KEY`, enable a Function URL) and `lambda/escalation_function.py` (set `NURSE_TOPIC_ARN`, `FAMILY_TOPIC_ARN`, add the `Alerts` stream trigger).
+3. Send a reading, either with `simulator/simulator.py` or the Lambda test event:
+
+```json
+{"headers": {"x-api-key": "YOUR_KEY"},
+ "body": "{\"patient_id\": \"bed12\", \"level_ml\": 400, \"flow_ml_hr\": 0}"}
+```
+
+4. A `FLOW_STOPPED` alert appears in `Alerts`, and the nurse and family topics receive a message.
+
+Secrets live in environment variables only and are never committed.
+
+## Honest limits
+
+- The IV sensor is **simulated**. A real version needs a drip sensor or load cell.
+- Alerts are delivered by **email** through SNS. SMS is supported by SNS, but the account's SMS spending threshold needs AWS Support approval, so SMS is not enabled in this demo.
+- Medicine text in the patient page is **demo data**. In real use it must come only from a prescription entered or confirmed by a doctor or nurse, never from AI memory.
+- This is a prototype, not a medical device.
 
 ## Roadmap
 
-- [x] IV ingest, alert rules, deduplicated alerts
-- [x] Simulator
-- [ ] Alert escalation to nurse and family (SNS)
-- [ ] Nurse dashboard
-- [ ] Patient voice flow (Polly, Translate)
-- [ ] Family circle and caregiver view
-- [ ] Short animated explainer: "what this drip does"
+- [ ] Supervisor escalation if the nurse does not acknowledge (Step Functions)
+- [ ] Nurse dashboard with acknowledge button
+- [ ] Prescription upload (Textract) with nurse confirmation
+- [ ] More languages through Amazon Translate, scheduled reminders through EventBridge
+- [ ] Family circle and caregiver streaks
